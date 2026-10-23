@@ -17,6 +17,7 @@ from .data import (
     DuplexS2SDataset,
     DuplexS2SDatasetConcatV,
     DuplexS2SDatasetConcatV1_1,
+    DuplexS2SDatasetConcatV1_3,
     DuplexSTTDataset,
     SALMDataset,
 )
@@ -41,6 +42,7 @@ __all__ = [
     'DuplexS2SDataset',
     'DuplexS2SDatasetConcatV',
     'DuplexS2SDatasetConcatV1_1',
+    'DuplexS2SDatasetConcatV1_3',
     'DuplexSTTDataset',
     'DuplexEARTTSDataset',
     'SALMDataset',

@@ -62,6 +62,14 @@ from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, NeuralT
 from nemo.utils import logging
 
 
+def _scaled_label_mask(text_labels: Tensor, pad_id: int, wait_id: int | None = None) -> Tensor:
+    """Text labels that receive the ``scale_loss_by="non_sil_t"`` weight: everything except PAD (and ``wait_id``)."""
+    mask = text_labels != pad_id
+    if wait_id is not None:
+        mask &= text_labels != wait_id
+    return mask
+
+
 def _get_rnnt_loss_class():
     """Lazy import for the standard NeMo RNNT loss wrapper (warprnnt/numba/pytorch backends
     auto-resolved). Keeps this module importable on environments without an RNNT loss backend
@@ -232,9 +240,11 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
         return self._single_token_id("^")
 
     @property
-    def text_end_id(self) -> int:
-        """Phrase-end marker ('*') written by the dataset's build_token_channel."""
-        return self._single_token_id("*")
+    def text_wait_id(self) -> int:
+        """Wait/filler marker ('*') written by the dataset's build_token_channel."""
+        if getattr(self, "_text_wait_id", None) is None:
+            self._text_wait_id = self._single_token_id("*")
+        return self._text_wait_id
 
     def _single_token_id(self, text: str) -> int:
         ids = self.tokenizer.text_to_ids(text)
@@ -519,8 +529,13 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
 
         loss_scale = seq_mask.clone().float()
         if self.cfg.get("scale_loss_by") == 'non_sil_t':
+            # With model.scale_loss_exempt_wait=true the wait/filler token ('*') is weighted like PAD.
             loss_scale[:, :, :1] = torch.where(
-                text_labels.unsqueeze(-1) != self.text_pad_id,
+                _scaled_label_mask(
+                    text_labels,
+                    self.text_pad_id,
+                    self.text_wait_id if self.cfg.get("scale_loss_exempt_wait", False) else None,
+                ).unsqueeze(-1),
                 self.cfg.get("scale_loss_mask", self.cfg.get("nonsil_weight", 4.0)),
                 loss_scale[:, :, :1],
             )
@@ -842,16 +857,9 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
 
     def on_validation_epoch_start(self) -> None:
         self.on_train_epoch_start()
-        # Val sees full data on every DDP rank (DataModule); only rank 0 should write shared
-        # metadata/WAVs to avoid duplicate rows and parallel truncation on shared filesystems.
-        if self.trainer.is_global_zero:
-            # single_rank_writer=True: only rank 0 ever instantiates/updates/computes this
-            # ResultsLogger (other ranks get `None`, see below), so there are no other-rank
-            # result files to poll/merge for and no other rank will ever call
-            # compute_and_save() -- see ResultsLogger.__init__ docstring.
-            self.results_logger = ResultsLogger(self.validation_save_path, single_rank_writer=True).reset()
-        else:
-            self.results_logger = None
+        # DataModule shards validation across DP ranks (global_rank=dp_rank), so every rank must
+        # log its own shard; rank 0 merges the per-rank files in compute_and_save().
+        self.results_logger = ResultsLogger(self.validation_save_path).reset()
         self.bleu = BLEU().reset()
         tolerance = int(
             self.cfg.get("val_acc_tolerance", 160) / (1000 / self.source_fps)
@@ -1158,7 +1166,7 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
             gen_text_len = gen_text_len_out
 
         # Drop the '^' / '*' phrase markers from the decoded text (replace with pad, which tokens_to_str strips).
-        is_marker = (gen_text == self.text_start_id) | (gen_text == self.text_end_id)
+        is_marker = (gen_text == self.text_start_id) | (gen_text == self.text_wait_id)
         gen_text_clean = gen_text.masked_fill(is_marker, self.text_pad_id)
 
         result = {
