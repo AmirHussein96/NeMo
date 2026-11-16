@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -23,6 +24,7 @@ from nemo.collections.asr.modules.transformer.transformer_modules import MultiHe
 from nemo.collections.asr.parts.submodules.adapters.attention_adapter_mixin import AttentionAdapterModuleMixin
 from nemo.collections.asr.parts.utils import adapter_utils
 from nemo.collections.common.parts import form_attention_mask
+from nemo.collections.common.parts.utils import ModuleBlock, build_module
 from nemo.core.classes.mixins import adapter_mixins
 
 __all__ = ["TransformerDecoder"]
@@ -42,6 +44,13 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
             attention layers, but before layer normalization
         ffn_dropout: probability of dropout applied to FFN output
         hidden_act: activation function used between two linear layers in FFN
+        pre_ln: whether to apply the layer norms before the sub-layers instead of after them
+        norm: block of the three layer norms, default `torch.nn.LayerNorm`;
+            a block is a class, a callable or a Hydra partial (``_target_`` with ``_partial_: true``),
+            built from the arguments the parent supplies, so a block section only names what deviates
+        self_attn: block of the self-attention, default `MultiHeadAttention`
+        cross_attn: block of the attention over the encoder states, default `MultiHeadAttention`
+        feed_forward: block of the feed-forward sub-layer, default `PositionWiseFF`
     """
 
     def __init__(
@@ -54,19 +63,34 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
         ffn_dropout: float = 0.0,
         hidden_act: str = "relu",
         pre_ln: bool = False,
+        norm: ModuleBlock | None = None,
+        self_attn: ModuleBlock | None = None,
+        cross_attn: ModuleBlock | None = None,
+        feed_forward: ModuleBlock | None = None,
     ):
         super().__init__()
         self.pre_ln = pre_ln
-        self.layer_norm_1 = nn.LayerNorm(hidden_size, eps=1e-5)
-        self.first_sub_layer = MultiHeadAttention(
-            hidden_size, num_attention_heads, attn_score_dropout, attn_layer_dropout
+        norm = norm or nn.LayerNorm
+        attention_defaults = dict(
+            hidden_size=hidden_size,
+            num_attention_heads=num_attention_heads,
+            attn_score_dropout=attn_score_dropout,
+            attn_layer_dropout=attn_layer_dropout,
         )
-        self.layer_norm_2 = nn.LayerNorm(hidden_size, eps=1e-5)
-        self.second_sub_layer = MultiHeadAttention(
-            hidden_size, num_attention_heads, attn_score_dropout, attn_layer_dropout
+        self.layer_norm_1 = build_module(norm, normalized_shape=hidden_size)
+        self.first_sub_layer = build_module(self_attn or MultiHeadAttention, **attention_defaults)
+        self.layer_norm_2 = build_module(norm, normalized_shape=hidden_size)
+        self.second_sub_layer = build_module(
+            cross_attn or MultiHeadAttention, return_xatt_scores=True, **attention_defaults
         )
-        self.layer_norm_3 = nn.LayerNorm(hidden_size, eps=1e-5)
-        self.third_sub_layer = PositionWiseFF(hidden_size, inner_size, ffn_dropout, hidden_act)
+        self.layer_norm_3 = build_module(norm, normalized_shape=hidden_size)
+        self.third_sub_layer = build_module(
+            feed_forward or PositionWiseFF,
+            hidden_size=hidden_size,
+            inner_size=inner_size,
+            ffn_dropout=ffn_dropout,
+            hidden_act=hidden_act,
+        )
 
         # Information for the adapter module mixin
         self.self_attention_model = "transf_abs"
@@ -79,7 +103,7 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
         residual = decoder_query
         decoder_query = self.layer_norm_1(decoder_query)
         decoder_keys = self.layer_norm_1(decoder_keys)
-        self_attn_output = self.first_sub_layer(decoder_query, decoder_keys, decoder_keys, decoder_mask)
+        self_attn_output, _ = self.first_sub_layer(decoder_query, decoder_keys, decoder_keys, decoder_mask)
         self_attn_output += residual
 
         if self.is_adapter_available():
@@ -95,7 +119,9 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
 
         residual = self_attn_output
         self_attn_output = self.layer_norm_2(self_attn_output)
-        enc_dec_attn_output = self.second_sub_layer(self_attn_output, encoder_states, encoder_states, encoder_mask)
+        enc_dec_attn_output, extra_output = self.second_sub_layer(
+            self_attn_output, encoder_states, encoder_states, encoder_mask
+        )
         enc_dec_attn_output += residual
 
         residual = enc_dec_attn_output
@@ -112,14 +138,14 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
             pack_input = self.forward_enabled_adapters(pack_input)
             output_states = pack_input['x']
 
-        return output_states
+        return output_states, extra_output
 
     def forward_postln(self, decoder_query, decoder_mask, decoder_keys, encoder_states, encoder_mask):
         """
         Post-LayerNorm block
         Order of operations: Self-Attn -> Residual -> LN -> Cross-Attn -> Residual -> LN -> FFN -> Residual -> LN
         """
-        self_attn_output = self.first_sub_layer(decoder_query, decoder_keys, decoder_keys, decoder_mask)
+        self_attn_output, _ = self.first_sub_layer(decoder_query, decoder_keys, decoder_keys, decoder_mask)
         self_attn_output += decoder_query
 
         if self.is_adapter_available():
@@ -135,7 +161,9 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
 
         self_attn_output = self.layer_norm_1(self_attn_output)
 
-        enc_dec_attn_output = self.second_sub_layer(self_attn_output, encoder_states, encoder_states, encoder_mask)
+        enc_dec_attn_output, extra_output = self.second_sub_layer(
+            self_attn_output, encoder_states, encoder_states, encoder_mask
+        )
         enc_dec_attn_output += self_attn_output
         enc_dec_attn_output = self.layer_norm_2(enc_dec_attn_output)
 
@@ -151,7 +179,7 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
             pack_ip = self.forward_enabled_adapters(pack_ip)
             output_states = pack_ip['x']
 
-        return self.layer_norm_3(output_states)
+        return self.layer_norm_3(output_states), extra_output
 
     def forward(self, decoder_query, decoder_mask, decoder_keys, encoder_states, encoder_mask):
         if self.pre_ln:
@@ -174,6 +202,27 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
 
 
 class TransformerDecoder(nn.Module):
+    """
+    Stack of Transformer decoder blocks with an optional final layer norm.
+
+    Args:
+        num_layers: number of decoder blocks
+        hidden_size: size of the embeddings in the model, also known as d_model
+        inner_size: number of neurons in the intermediate part of the feed-forward net
+        num_attention_heads: number of heads in multi-head attention
+        attn_score_dropout: probability of dropout applied to attention scores
+        attn_layer_dropout: probability of dropout applied to the output of the attention layers,
+            but before layer normalization
+        ffn_dropout: probability of dropout applied to the feed-forward output
+        hidden_act: activation function used between the two linear layers of the feed-forward net
+        pre_ln: whether to apply the layer norms before the sub-layers instead of after them
+        pre_ln_final_layer_norm: with `pre_ln`, whether a final layer norm follows the last block
+        norm: block of every layer norm, including the final one, see `TransformerDecoderBlock`
+        self_attn: block of the self-attention of every block, see `TransformerDecoderBlock`
+        cross_attn: block of the attention over the encoder states of every block, see `TransformerDecoderBlock`
+        feed_forward: block of the feed-forward sub-layer of every block, see `TransformerDecoderBlock`
+    """
+
     def __init__(
         self,
         num_layers: int,
@@ -186,11 +235,15 @@ class TransformerDecoder(nn.Module):
         hidden_act: str = "relu",
         pre_ln: bool = False,
         pre_ln_final_layer_norm: bool = True,
+        norm: ModuleBlock | None = None,
+        self_attn: ModuleBlock | None = None,
+        cross_attn: ModuleBlock | None = None,
+        feed_forward: ModuleBlock | None = None,
     ):
         super().__init__()
 
         if pre_ln and pre_ln_final_layer_norm:
-            self.final_layer_norm = nn.LayerNorm(hidden_size, eps=1e-5)
+            self.final_layer_norm = build_module(norm or nn.LayerNorm, normalized_shape=hidden_size)
         else:
             self.final_layer_norm = None
 
@@ -205,6 +258,10 @@ class TransformerDecoder(nn.Module):
             ffn_dropout,
             hidden_act,
             pre_ln,
+            norm=norm,
+            self_attn=self_attn,
+            cross_attn=cross_attn,
+            feed_forward=feed_forward,
         )
         self.layers = nn.ModuleList([copy.deepcopy(layer) for _ in range(num_layers)])
         self.diagonal = 0
@@ -251,9 +308,14 @@ class TransformerDecoder(nn.Module):
             else:
                 cached_mems_list = memory_states.unsqueeze(0)
 
+        xatt_scores_list = []
+
         for i, layer in enumerate(self.layers):
-            decoder_states = layer(decoder_states, decoder_attn_mask, memory_states, encoder_states, encoder_attn_mask)
+            decoder_states, extra_output = layer(
+                decoder_states, decoder_attn_mask, memory_states, encoder_states, encoder_attn_mask
+            )
             memory_states = self._get_memory_states(decoder_states, decoder_mems_list, i + 1)
+            xatt_scores_list.append(extra_output['xatt_scores'])
             if return_mems:
                 if return_mems_as_list:
                     cached_mems_list.append(memory_states)
@@ -270,9 +332,9 @@ class TransformerDecoder(nn.Module):
                     cached_mems_list = torch.cat((cached_mems_list, memory_states.unsqueeze(0)), dim=0)
 
         if return_mems:
-            return cached_mems_list
+            return cached_mems_list, xatt_scores_list
         else:
-            return memory_states
+            return memory_states, xatt_scores_list
 
     def input_example(self, max_batch=1, max_dim=256):
         """
