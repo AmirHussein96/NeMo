@@ -373,7 +373,13 @@ def build_token_channel(
 
     ``stats``, if given, is updated in place with ``phrases``, ``carried_phrases`` (phrases that overflowed into the
     next one), ``carried_tokens`` (tokens written in a later phrase than their own), ``truncated`` and
-    ``dropped_tokens`` (text lost for good).
+    ``dropped_tokens`` (text lost for good), ``no_wait_frame`` (phrases whose text ended exactly at the phrase end, so
+    they get no wait token) and ``eos_hits_text`` (of those, the last phrase, whose final text token EOS overwrites).
+
+    Whenever the text written up to a phrase's end completes a phrase that ends with sentence-ending punctuation
+    (``.``, ``!``, ``?``, ...), EOS is also written on the last frame of that phrase's duration (``sentence_eos`` in
+    ``stats``; ``eos_hits_text`` also counts the cases where it overwrites a text token). The next phrase starts again
+    with BOS + text. The final EOS of the last phrase is still always written.
     """
     if wait_id is None:
         wait_id = _single_token_id(tokenizer, "*")
@@ -408,12 +414,22 @@ def build_token_channel(
         if n > 0:
             tokens[pos + 1 : pos + 1 + n] = torch.as_tensor([t for t, _ in queue[:n]], dtype=torch.long)
             _count(stats, carried_tokens=sum(owner != i for _, owner in queue[:n]))
+            last_owner = queue[n - 1][1]
         del queue[:n]
         if not queue:
             tokens[pos + 1 + n : end] = wait_id
+            if pos + 1 + n >= end:  # the text ended exactly at the phrase end: no frame is left for the wait token
+                _count(stats, no_wait_frame=1, eos_hits_text=int(i == len(sups) - 1))
         elif i < len(sups) - 1:
             _count(stats, carried_phrases=1)
         cursor = end
+        if n > 0 and end - 1 > pos:
+            # EOS closes a sentence: when the last token written so far completes a phrase whose text ends with
+            # sentence-ending punctuation, EOS goes on the last frame of this phrase's duration (not right after the
+            # punctuation). The next phrase then starts over with its own BOS + text.
+            if (not queue or queue[0][1] != last_owner) and _ENDS_SENTENCE_RE.search(sups[last_owner].text):
+                _count(stats, sentence_eos=1, eos_hits_text=int(pos + 1 + n >= end))
+                tokens[end - 1] = tokenizer.eos
     if queue:  # whatever is left after the last phrase cannot be placed anywhere
         _count(stats, truncated=1, dropped_tokens=len(queue))
     if eospos is not None:
@@ -425,6 +441,9 @@ def build_token_channel(
         eos_frame = min(max(eospos - 1, 0), len(tokens) - 1)
         tokens[eos_frame] = tokenizer.eos
     return tokens
+
+
+_ENDS_SENTENCE_RE = re.compile(r"[.!?…。！？]['\"”’»)\]]*\s*$")
 
 
 def _strip_timestamps(
