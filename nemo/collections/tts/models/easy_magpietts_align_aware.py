@@ -67,6 +67,30 @@ from typing import List
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
 
+def _global_language_means(values_by_lang, device):
+    """Mean of the per-sample values of every language over all ranks, identical keys (sorted) on every rank.
+
+    ``values_by_lang`` maps a language to the list of this rank's values (it may lack languages the other ranks have).
+    Languages are gathered over the ranks, and the sum and the count of each are all-reduced, so every rank returns the
+    same dict and issues the same collectives. Without ``torch.distributed`` it is the plain local mean.
+    """
+    distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+    langs = set(values_by_lang)
+    if distributed:
+        gathered = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(gathered, sorted(langs))
+        langs = {lang for rank_langs in gathered for lang in rank_langs}
+    langs = sorted(langs)
+    stats = torch.zeros(len(langs), 2, dtype=torch.float64, device=device)
+    for i, lang in enumerate(langs):
+        vals = values_by_lang.get(lang, [])
+        stats[i, 0] = float(sum(vals))
+        stats[i, 1] = float(len(vals))
+    if distributed:
+        torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.SUM)
+    return {lang: (stats[i, 0] / stats[i, 1].clamp(min=1)).float() for i, lang in enumerate(langs)}
+
+
 @dataclass
 class ProcessBatchOutput:
     """
@@ -1863,6 +1887,85 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
                         val_output['val_ssim'] = torch.tensor(np.mean(batch_ssim), device=self.device)
                     if batch_utmos:
                         val_output['val_utmos'] = torch.tensor(np.mean(batch_utmos), device=self.device)
+
+        if self.cfg.get("report_special_tokens", True):
+            val_output["special"] = self._special_token_counts(batch_output)
+        self.validation_step_outputs.append(val_output)
+
+        return val_output
+
+    _SPECIAL_NAMES = ("ph_bos", "ph_eos", "ph_star")
+
+    def _special_token_counts(self, out):
+        """Per-batch counts (correct, total) of the special tokens of the PHONEME channel, teacher-forced, at the REFERENCE positions: for every valid step where the reference phoneme target holds the token
+        (BOS / EOS / `*` fill), the argmax of the model's prediction at the same step must be that token. Returns {name: (correct, total)} of int64 scalars; the keys are always the same (ranks must agree)."""
+        zero = lambda: torch.zeros((), dtype=torch.long, device=self.device)
+        counts = {n: (zero(), zero()) for n in self._SPECIAL_NAMES}
+        if self.phoneme_tokenizer is None or out.phoneme_logits is None:
+            return counts
+        with torch.no_grad():
+            pt = self.phoneme_tokenizer
+            tgt = out.phoneme_tokens_target[:, 0]  # (B, T), first stacked phoneme channel
+            valid = get_mask_from_lengths(out.phoneme_tokens_lens_target, x=tgt).bool().to(tgt.device)
+            pred = out.phoneme_logits[:, :, : self.phoneme_vocab_size].argmax(dim=-1)  # (B, T)
+            for name, tok in (("ph_bos", pt.bos_token_id), ("ph_eos", pt.eos_token_id), ("ph_star", int(self.cfg.get("phoneme_fill_id", 21)))):
+                ref = (tgt == tok) & valid
+                counts[name] = ((pred == tok)[ref].sum().long(), ref.sum().long())
+        return counts
+
+    def on_fit_start(self):
+        super().on_fit_start()
+        if not hasattr(self, "_codec_sil_codes_buffer"):
+            self._generate_codec_silence_buffer()
+
+    def on_validation_epoch_start(self) -> None:
+        if torch.distributed.is_initialized():
+            self.trainer.strategy.model.require_backward_grad_sync = False
+
+    def on_validation_epoch_end(self):
+        collect = lambda key: torch.stack([x[key] for x in self.validation_step_outputs]).mean()
+        val_loss = collect("val_loss")
+        val_codebook_loss = collect("val_codebook_loss")
+
+        self.log("val_loss", val_loss, prog_bar=True, sync_dist=True)
+        self.log("val/codebook_loss", val_codebook_loss, prog_bar=True, sync_dist=True)
+
+        if self.local_transformer_type != LocalTransformerType.NO_LT:
+            val_local_transformer_loss = collect("val_local_transformer_loss")
+            self.log("val/local_transformer_loss", val_local_transformer_loss, prog_bar=True, sync_dist=True)
+
+        if self.phoneme_tokenizer is not None:
+            val_phoneme_loss = collect("val_phoneme_loss")
+            self.log("val/phoneme_loss", val_phoneme_loss, prog_bar=True, sync_dist=True)
+
+        if self.run_val_inference:
+            # Collect metrics only from outputs that have them
+            def collect_if_exists(key):
+                values = [x[key] for x in self.validation_step_outputs if key in x]
+                if values:
+                    return torch.stack(values).mean()
+                return None
+
+            val_metrics = ["val_cer", "val_wer", "val_ssim", "val_utmos"]
+            for val_metric in val_metrics:
+                metric_value = collect_if_exists(val_metric)
+                if metric_value is not None:
+                    self.log(val_metric.replace("val_", "val/", 1), metric_value, prog_bar=True, sync_dist=True)
+
+            if self.use_multilingual_asr:
+                lang_cer = {}
+                lang_wer = {}
+                for x in self.validation_step_outputs:
+                    if 'val_languages' not in x or 'val_cer_list' not in x or 'val_wer_list' not in x:
+                        continue
+                    for lang, cer, wer in zip(x['val_languages'], x['val_cer_list'], x['val_wer_list']):
+                        lang_cer.setdefault(lang, []).append(cer)
+                        lang_wer.setdefault(lang, []).append(wer)
+                # Every rank must log the same keys in the same order: Lightning issues one collective per logged key at the
+                # epoch end, so a rank that saw a language the others did not (or the reverse) deadlocks the job.
+                for name, per_lang in (("cer", lang_cer), ("wer", lang_wer)):
+                    for lang, mean in _global_language_means(per_lang, self.device).items():
+                        self.log(f"val/{name}_lang_{lang}", mean, prog_bar=True)
 
         if self.cfg.get("report_special_tokens", True):
             val_output["special"] = self._special_token_counts(batch_output)
