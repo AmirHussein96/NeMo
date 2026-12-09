@@ -57,3 +57,16 @@ def test_ranks_with_different_languages_get_identical_keys():
     assert res[0] == res[1]
     assert res[0]["de"] == pytest.approx(1.5)
     assert res[0]["fr"] == pytest.approx(4.0)
+
+
+@pytest.mark.unit
+def test_validation_epoch_end_uses_the_synchronised_language_means():
+    import inspect
+
+    from nemo.collections.tts.models import easy_magpietts_align_aware as mod
+
+    source = inspect.getsource(mod.EasyMagpieTTSAlignAwareModel)
+    # a single hook (a second definition would silently override it) that logs the language metrics through the helper
+    assert source.count("def on_validation_epoch_end") == 1
+    assert "_global_language_means(" in source
+    assert 'f"val/cer_lang_{lang}"' not in source
