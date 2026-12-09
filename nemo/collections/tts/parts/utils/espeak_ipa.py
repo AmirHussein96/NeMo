@@ -121,7 +121,10 @@ def _get_backend(voice: str):
     os.makedirs(home, exist_ok=True)
     link = os.path.join(home, "espeak-ng-data")
     if not os.path.exists(link):
-        os.symlink(loader.get_data_path(), link)
+        try:
+            os.symlink(loader.get_data_path(), link)
+        except FileExistsError:  # several ranks of one node create the link at the same time
+            pass
     EspeakWrapper.set_library(loader.get_library_path())
     old_home = os.environ.get("HOME")
     os.environ["HOME"] = home

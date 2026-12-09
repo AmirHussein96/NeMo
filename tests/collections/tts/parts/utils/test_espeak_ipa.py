@@ -12,10 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
 import re
+import shutil
 
 import pytest
 
+from nemo.collections.tts.parts.utils import espeak_ipa
 from nemo.collections.tts.parts.utils.espeak_ipa import IPAError, generate_ipa, generate_ipa_batch, supported_languages, voice_for
 
 TEXTS = {
@@ -70,3 +73,27 @@ def test_empty_texts_give_empty_ipa_and_keep_their_position():
 def test_every_phrase_is_phonemized_on_its_own():
     phrases = ["Guten Morgen.", "Wie geht es dir?"]
     assert generate_ipa_batch(phrases, "de") == [generate_ipa(p, "de") for p in phrases]
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("espeak")
+def test_espeak_data_link_created_by_another_rank_is_tolerated(monkeypatch):
+    """All ranks of a node build the espeak backend at the same time: the one that loses the race finds the link of the
+    espeak data already there (os.symlink raises FileExistsError), which must not crash the rank."""
+    import espeakng_loader
+
+    user = f"espeak_race_test_{os.getpid()}"
+    home = f"/tmp/{user}_espeak_home"
+    link = os.path.join(home, "espeak-ng-data")
+    monkeypatch.setenv("USER", user)
+    monkeypatch.setattr(espeak_ipa, "_backends", {})
+    os.makedirs(home, exist_ok=True)
+    try:
+        os.symlink(espeakng_loader.get_data_path(), link)  # "the other rank" already created it
+        real_exists = os.path.exists
+        # this rank checked just before the other one created the link: the existence check says it is not there yet
+        monkeypatch.setattr(os.path, "exists", lambda path: False if path == link else real_exists(path))
+        assert espeak_ipa._get_backend("de") is not None
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
