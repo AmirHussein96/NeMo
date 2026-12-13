@@ -963,7 +963,7 @@ class EasyMagpieTTSModel(EasyMagpieTTSInferenceModel):
             if torch.rand(1).item() < self.cfg_unconditional_prob:
                 dropout_conditional_input = True
 
-        # 1. Prepare context tensors (without text)
+        # 1. Prepare context tensors (without target text)
         context_embedding, context_lens, context_audio_codes_processed, context_audio_codes_lens_processed = (
             self.prepare_context_tensors(
                 context_text_tokens=context_text_tokens,

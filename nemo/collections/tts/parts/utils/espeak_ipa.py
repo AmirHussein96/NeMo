@@ -114,6 +114,7 @@ def _get_backend(voice: str):
             raise IPAError("no espeak library: install espeakng-loader or libespeak-ng")
         EspeakWrapper.set_library(lib)
         _backends[voice] = EspeakBackend(voice, with_stress=True, preserve_punctuation=True)
+        _report_backend(voice, mode, lib, _backends[voice])
         return _backends[voice]
 
     # espeak looks for its data in $HOME/espeak-ng-data at initialisation and its path buffer is short: give it a short HOME with a link to the data of the wheel, only while it initialises
@@ -130,9 +131,19 @@ def _get_backend(voice: str):
     os.environ["HOME"] = home
     try:
         _backends[voice] = EspeakBackend(voice, with_stress=True, preserve_punctuation=True)
+        _report_backend(voice, mode, loader.get_library_path(), _backends[voice])  # inside: querying the version initialises espeak again, which needs the short HOME
     finally:
         if old_home is None:
             os.environ.pop("HOME", None)
         else:
             os.environ["HOME"] = old_home
     return _backends[voice]
+
+
+def _report_backend(voice: str, mode: str, lib: str, backend) -> None:
+    """One line per voice and process: which espeak library and version generate the IPA (greppable: `[espeak_ipa]`)."""
+    try:
+        version = backend.version()
+    except Exception:  # the version is only informative
+        version = "unknown"
+    print(f"[espeak_ipa] voice={voice} ESPEAK_LIB={mode} lib={lib} version={version}", file=sys.stderr, flush=True)

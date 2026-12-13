@@ -1894,7 +1894,7 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
 
         return val_output
 
-    _SPECIAL_NAMES = ("ph_bos", "ph_eos", "ph_star")
+    _SPECIAL_NAMES = ("ph_bos", "ph_eos", "ph_star", "ph_real")  # ph_real = all other valid positions (real phonemes only), logged as val/phoneme_acc
 
     def _special_token_counts(self, out):
         """Per-batch counts (correct, total) of the special tokens of the PHONEME channel, teacher-forced, at the REFERENCE positions: for every valid step where the reference phoneme target holds the token
@@ -1911,6 +1911,12 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
             for name, tok in (("ph_bos", pt.bos_token_id), ("ph_eos", pt.eos_token_id), ("ph_star", int(self.cfg.get("phoneme_fill_id", 21)))):
                 ref = (tgt == tok) & valid
                 counts[name] = ((pred == tok)[ref].sum().long(), ref.sum().long())
+            # real phonemes: valid positions whose reference is none of BOS / EOS / `*` fill / PAD
+            special_ids = [pt.bos_token_id, pt.eos_token_id, int(self.cfg.get("phoneme_fill_id", 21)), getattr(pt, "pad", -1)]
+            real = valid.clone()
+            for sid in special_ids:
+                real &= tgt != sid
+            counts["ph_real"] = ((pred == tgt)[real].sum().long(), real.sum().long())
         return counts
 
     def on_fit_start(self):
@@ -1951,6 +1957,10 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
                 metric_value = collect_if_exists(val_metric)
                 if metric_value is not None:
                     self.log(val_metric.replace("val_", "val/", 1), metric_value, prog_bar=True, sync_dist=True)
+                    if val_metric == "val_cer":
+                        # Alias without '/': a checkpoint callback that monitors it can put it in the filename, and
+                        # NeMoModelCheckpoint can re-read the score from the filename when a run resumes.
+                        self.log("val_cer", metric_value, sync_dist=True)
 
             if self.use_multilingual_asr:
                 lang_cer = {}
@@ -1980,7 +1990,8 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
             for i, n in enumerate(self._SPECIAL_NAMES):
                 correct, total = int(totals[i, 0]), int(totals[i, 1])
                 if total > 0:
-                    self.log(f"val/special/{n}_acc", torch.tensor(correct / total, device=self.device), rank_zero_only=True)
+                    key = "val/phoneme_acc" if n == "ph_real" else f"val/special/{n}_acc"
+                    self.log(key, torch.tensor(correct / total, device=self.device), rank_zero_only=True)
                     self.log(f"val/special/{n}_n", torch.tensor(float(total), device=self.device), rank_zero_only=True)
 
         self.validation_step_outputs.clear()  # free memory
