@@ -258,10 +258,32 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
         return total_codebook_loss, loss_mask
 
     def _phoneme_weights(self):
-        """(token_weight, fill_pad_weight) of the training-only phoneme loss weighting; (1, 1) in eval mode."""
+        """(token_weight, pad_weight, fill_weight) of the training-only phoneme loss weighting; (1, 1, 1) in eval mode.
+
+        `phoneme_pad_weight` / `phoneme_fill_weight` (PAD and `*` fill separately) default to None = both use the legacy `phoneme_fill_pad_weight`.
+        """
         if not self.training:
-            return 1.0, 1.0
-        return float(self.cfg.get("phoneme_token_weight", 1.0)), float(self.cfg.get("phoneme_fill_pad_weight", 1.0))
+            return 1.0, 1.0, 1.0
+        legacy = float(self.cfg.get("phoneme_fill_pad_weight", 1.0))
+        pad_w = self.cfg.get("phoneme_pad_weight", None)
+        fill_w = self.cfg.get("phoneme_fill_weight", None)
+        return (
+            float(self.cfg.get("phoneme_token_weight", 1.0)),
+            legacy if pad_w is None else float(pad_w),
+            legacy if fill_w is None else float(fill_w),
+        )
+
+    def _phoneme_pad_excluded(self):
+        """True when PAD positions are left out of the phoneme loss completely (numerator AND denominator), in training AND validation: a true mean over the scored positions, like Quan's `phoneme_loss_mask_padding`.
+
+        Config only. On when the PAD weight is 0 and it was set via the new `phoneme_pad_weight`, or the fill IS PAD (`phoneme_fill_id` == pad id). The legacy `phoneme_fill_pad_weight: 0` with a `*` fill keeps the old behavior (PAD counted in the denominator).
+        """
+        if self.phoneme_tokenizer is None:
+            return False
+        explicit = self.cfg.get("phoneme_pad_weight", None)
+        pad_w = float(self.cfg.get("phoneme_fill_pad_weight", 1.0)) if explicit is None else float(explicit)
+        star_id = int(self.cfg.get("phoneme_fill_id", 21))
+        return pad_w == 0.0 and (explicit is not None or star_id == self.phoneme_tokenizer.pad)
 
     def _phoneme_weighting_on(self):
         """True when the weighting is configured (config only, identical on every rank), also on dropout steps that compute no phoneme loss."""
@@ -316,11 +338,12 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
 
         total_phoneme_loss = None
         total_unweighted = None
-        # Optional TRAINING-only weighting, ignored in eval mode (so val_loss is always unweighted), both default 1.0 = disabled = the plain mean cross-entropy: `phoneme_token_weight` multiplies real phoneme tokens + BOS + EOS, `phoneme_fill_pad_weight` multiplies PAD and the `*` fill (e.g. 0.2 = 1/5) (like
+        # Optional TRAINING-only weighting, ignored in eval mode (so val_loss is not re-weighted; only the PAD exclusion below, a mask, also applies in eval), both default 1.0 = disabled = the plain mean cross-entropy: `phoneme_token_weight` multiplies real phoneme tokens + BOS + EOS, `phoneme_fill_pad_weight` multiplies PAD and the `*` fill (e.g. 0.2 = 1/5) (like
         # `scale_loss_by=non_sil_t` + `scale_loss_exempt_wait` of the S2S model). The weighted sum is divided by the number of valid positions, as in the plain loss, so the loss scale grows with the weight.
-        token_w, fill_w = self._phoneme_weights()  # training only: validation (and val_loss) stay unweighted
-        weighted = (token_w != 1.0) or (fill_w != 1.0)
+        token_w, pad_w, fill_w = self._phoneme_weights()  # training only: validation (and val_loss) stay unweighted
+        weighted = (token_w != 1.0) or (pad_w != 1.0) or (fill_w != 1.0)
         star_id = int(self.cfg.get("phoneme_fill_id", 21))
+        pad_excluded = self._phoneme_pad_excluded()  # PAD out of numerator and denominator, also in validation (see _phoneme_pad_excluded)
 
         for codebook in range(self.phoneme_stacking_factor):
             si = codebook * self.phoneme_vocab_size
@@ -339,11 +362,16 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
             if custom_mask is not None:
                 effective_mask = effective_mask * custom_mask
 
+            is_pad = phoneme_targets == self.phoneme_tokenizer.pad
+            if pad_excluded:
+                effective_mask = effective_mask * (~is_pad).to(effective_mask.dtype)
             denom = effective_mask.sum().clamp_min(1.0)
             unweighted = (raw_loss * effective_mask).sum() / denom
             if weighted:
-                scaled = (phoneme_targets != self.phoneme_tokenizer.pad) & (phoneme_targets != star_id)  # real tokens + BOS + EOS
-                weights = torch.where(scaled, torch.full_like(raw_loss, token_w), torch.full_like(raw_loss, fill_w))  # PAD and * get fill_w
+                is_fill = (phoneme_targets == star_id) & ~is_pad  # if the fill id equals the PAD id the position is PAD
+                weights = torch.full_like(raw_loss, token_w)  # real tokens + BOS + EOS
+                weights = torch.where(is_fill, torch.full_like(raw_loss, fill_w), weights)
+                weights = torch.where(is_pad, torch.full_like(raw_loss, pad_w), weights)
                 phoneme_loss = (raw_loss * effective_mask * weights).sum() / denom
             else:
                 phoneme_loss = unweighted
@@ -853,6 +881,7 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
 
             # Replace user/non-agent regions with a learned token.
             # Important: audio_codes_input predicts audio_codes_target, so input mask must be shifted.
+            # TODO: check if this is correct the user should not stop speaking.
             if self.cfg.get("use_user_speaking_token", False):
                 target_non_agent = (~target_agent_mask) & valid
 
@@ -2070,6 +2099,8 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
                 phoneme_turn_dropout_turn_prob=self.cfg.get("phoneme_turn_dropout_turn_prob", 0.0),
                 phoneme_turn_max_words_to_drop=self.cfg.get("phoneme_turn_max_words_to_drop", 0),
                 build_source_text=self.cfg.get("build_source_text", False),  # the source text channel is not used by the TTS: off by default
+                text_fill_id=self.cfg.get("text_fill_id", 21),  # 21 = `*` fill (default, as before); 0 = PAD (no fill) in the text channel
+                phoneme_fill_id=self.cfg.get("phoneme_fill_id", 21),  # same for the phoneme channel (also read by the phoneme loss / metrics)
             )
             dataset = FallbackDataset(dataset)
         else:
