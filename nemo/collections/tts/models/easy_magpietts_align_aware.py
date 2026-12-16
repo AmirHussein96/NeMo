@@ -38,8 +38,10 @@ from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_confi
 from nemo.collections.tts.data.text_to_speech_dataset_lhotse import MagpieTTSLhotseDataset, setup_tokenizers
 from nemo.collections.tts.data.text_to_speech_dataset_lhotse_align_aware import MagpieTTSLhotseAlignAwareDataset
 from nemo.collections.tts.models.easy_magpietts_inference import EasyMagpieTTSInferenceModel, TrainingMode
+from nemo.collections.tts.modules import magpietts_modules as _mm
 from nemo.collections.tts.modules.magpietts_modules import (
     LocalTransformerType,
+    SpecialAudioToken,
     add_special_tokens,
     remove_eos_token,
     remove_special_tokens,
@@ -152,6 +154,16 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
         self.local_transformer_loss_scale = cfg.get('local_transformer_loss_scale', 1.0)
 
         self.cross_entropy_loss = nn.CrossEntropyLoss(reduction='none')
+
+        # Timing channel (default OFF, `use_timing_channel`): per text frame the remaining length of its phrase in frames (see the dataset's `build_timing`), embedded and added on the text clock like
+        # the source channel. `timing_embedding`: "text" (default; the number as a string through the TTS text embedding, no new parameters) | "learned" (a small trainable table, row 0 = zeros).
+        self.timing_max_frames = int(cfg.get('timing_max_frames', 750))
+        self._timing_token_cache = {}  # number -> token ids (`text` mode: any number, no maximum)
+        if cfg.get('use_timing_channel', False) and cfg.get('timing_embedding', 'text') == 'learned':
+            self.timing_embedding_table = nn.Embedding(self.timing_max_frames + 1, cfg.embedding_dim, padding_idx=0)
+            nn.init.normal_(self.timing_embedding_table.weight, std=0.02)
+            with torch.no_grad():
+                self.timing_embedding_table.weight[0].zero_()
 
         # Validation inference with metrics (optional)
         self.run_val_inference = cfg.get('run_val_inference', False)
@@ -1086,9 +1098,12 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
         speech_eos_mask = None
         speech_bos_mask = None
         if self.cfg.get("use_multiturn_dataset", False):
-            speech_bos_mask = text == self.bos_id  # (B, T) phrase onsets: predicted as audio BOS targets
+            # `audio_phrase_markers` (default true = as before): the audio BOS / EOS TARGETS at phrase onsets / sentence ends. False: no audio BOS target and no internal audio EOS target (the speech step on those
+            # frames stays real speech); only the final EOS (the last text EOS) remains. The text / phoneme channels keep their BOS / EOS either way (see also `text_internal_eos`).
+            markers = bool(self.cfg.get("audio_phrase_markers", True)) and not self.cfg.get("final_markers_only", False)
+            speech_bos_mask = (text == self.bos_id) if markers else None  # (B, T) phrase onsets: predicted as audio BOS targets
             # Alignment-aware layout: the audio EOS follows the EOS of the target TEXT channel (no interruption marker). The text keeps its EOS: the model sees it as a cue.
-            speech_eos_mask = text == self.eos_id  # (B, T)
+            speech_eos_mask = (text == self.eos_id) if markers else _keep_last_true(text == self.eos_id)  # (B, T)
 
         # 3. Prepare text channel embeddings
         text_channel_embedding, text_channel_lens = self.prepare_text_channel_embeddings(
@@ -1358,6 +1373,49 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
             selected_training_mode=selected_training_mode.name if selected_training_mode is not None else None,
         )
 
+    def _timing_text_embeddings(self, ids: torch.Tensor) -> torch.Tensor:
+        """(B, T) ints (any size, no maximum) -> (B, T, E). Every distinct number of the batch is written as a string, tokenized with the text tokenizer (cached) and embedded with the TTS text
+        embedding (CAS / subword, as the text channel). Several tokens are pooled with position weights 1, 2, 3 ... (normalized), so "12" and "21" differ. 0 (no phrase) is the zero vector.
+        Gradients reach the text embedding."""
+        values, inverse = torch.unique(ids, return_inverse=True)  # (U,), ids.shape
+        emb_dim = self.cfg.embedding_dim
+        nonzero = (values > 0).nonzero().flatten()
+        table = torch.zeros(values.numel(), emb_dim, device=ids.device, dtype=self.dtype)
+        if nonzero.numel() > 0:
+            name = self.cfg.get("timing_tokenizer_name", "nemotron_nano_30b")
+            toks = []
+            for n in values[nonzero].tolist():
+                if n not in self._timing_token_cache:
+                    self._timing_token_cache[n] = self.tokenizer.encode(text=str(n), tokenizer_name=name)
+                toks.append(self._timing_token_cache[n])
+            lens = torch.tensor([len(t) for t in toks], device=ids.device)
+            token_ids = torch.full((len(toks), int(lens.max())), self.tokenizer.pad, dtype=torch.long, device=ids.device)
+            for i, t in enumerate(toks):
+                token_ids[i, : len(t)] = torch.tensor(t, device=ids.device)
+            pooled = _pool_number_tokens(self.embed_text_tokens(token_ids, text_lens=lens), lens)  # (U', E)
+            table = table.to(pooled.dtype).index_copy(0, nonzero, pooled)
+        return table[inverse]
+
+    def _timing_embeddings(self, timing_ids: torch.Tensor) -> torch.Tensor:
+        """(B, T) ints -> (B, T, E). 0 = no phrase = zero vector. `learned`: clipped to `timing_max_frames` (fixed table); `text`: no limit."""
+        if self.cfg.get("timing_embedding", "text") == "learned":
+            return self.timing_embedding_table(timing_ids.clamp(0, self.timing_max_frames))
+        return self._timing_text_embeddings(timing_ids)
+
+    def _embed_conditioning(self, batch):
+        """Source-audio embedding (+ timing embedding when `use_timing_channel`): `(emb (B, T, E), lens)` or `(None, None)`. Both share the text clock, so they simply add."""
+        emb, lens = self._embed_source_audio(batch)
+        if not self.cfg.get("use_timing_channel", False) or batch.get("timing_ids") is None:
+            return emb, lens
+        timing = self._timing_embeddings(batch["timing_ids"].to(self.device)).to(self.dtype if emb is None else emb.dtype)
+        t_lens = batch["text_lens"].to(timing.device)
+        if emb is None:
+            return timing, t_lens
+        width = max(emb.size(1), timing.size(1))
+        emb = torch.nn.functional.pad(emb, (0, 0, 0, width - emb.size(1)))
+        timing = torch.nn.functional.pad(timing, (0, 0, 0, width - timing.size(1)))
+        return emb + timing, torch.maximum(lens.to(t_lens.device), t_lens)
+
     def _embed_source_audio(self, batch):
         """Embed the WHOLE source (user) recording of each cut as one sequence: codec -> index converter -> stack (2 codec frames per step) -> audio embedding.
 
@@ -1402,7 +1460,7 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
             audio_lens = batch['audio_lens']
             audio_codes, audio_codes_lens = self._codec_helper.audio_to_codes(audio, audio_lens)
 
-        user_audio_embedded, user_audio_embedded_lens = self._embed_source_audio(batch)
+        user_audio_embedded, user_audio_embedded_lens = self._embed_conditioning(batch)
 
         batch_output = self.process_batch(
             text=batch['text'],
@@ -1518,9 +1576,11 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
         """Parent streaming generation + the SOURCE channel: training adds the source embedding of text frame t to the input of step t (`condition_on_user_speech`), the parent's `infer_batch` never feeds it.
         The embedding is computed once per batch, `streaming_step` below injects row `text_tokens_seen` at every step after the context phase."""
         self._infer_source = None
-        if self.cfg.get("use_multiturn_dataset", False) and self.cfg.get("condition_on_user_speech", False) and batch.get("source_audio") is not None:
+        has_source = self.cfg.get("condition_on_user_speech", False) and batch.get("source_audio") is not None
+        has_timing = self.cfg.get("use_timing_channel", False) and batch.get("timing_ids") is not None
+        if self.cfg.get("use_multiturn_dataset", False) and (has_source or has_timing):
             with torch.no_grad():
-                emb, lens = self._embed_source_audio(batch)
+                emb, lens = self._embed_conditioning(batch)
             if emb is not None:
                 self._infer_source = (emb, lens)
         self._early_eos_count = 0
@@ -1558,9 +1618,24 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
             rows = emb[torch.arange(batch_size, device=emb.device), seen.clamp(max=emb.size(1) - 1).to(emb.device)]
             user_audio_channel_embedding = rows * valid.to(emb.device).view(-1, 1).to(rows.dtype)
         was_finished = state.finished.clone()
-        out = super().streaming_step(
-            state, text_tokens, force_dropout_text, user_audio_channel_embedding=user_audio_channel_embedding, **kwargs
-        )
+        if self.cfg.get("allow_audio_bos_at_decode", True) and self.cfg.get("audio_phrase_markers", True) and not self.cfg.get("final_markers_only", False):
+            # DEFAULT ON (2026-12-16). Train/decode match at phrase onsets: training predicts the audio BOS on the frame of every phrase-onset text BOS (and feeds it back), but the stock sampler
+            # forbids it, so decode had to sample speech there and fed it back where training had a BOS. Measured (fill/pad 0.1, step 10000, 884 dev clips): CER 0.0815 -> 0.0671, WER 0.1208 -> 0.1027.
+            # Set `++model.allow_audio_bos_at_decode=false` to reproduce numbers decoded before this fix.
+            # Allow it for this step only (module-level filter swapped and restored; shared code untouched).
+            orig_filter = _mm.clear_forbidden_logits
+            _mm.clear_forbidden_logits = _clear_forbidden_logits_keep_bos
+            try:
+                out = super().streaming_step(
+                    state, text_tokens, force_dropout_text, user_audio_channel_embedding=user_audio_channel_embedding, **kwargs
+                )
+            finally:
+                _mm.clear_forbidden_logits = orig_filter
+            self._silence_audio_bos_frames(state)
+        else:
+            out = super().streaming_step(
+                state, text_tokens, force_dropout_text, user_audio_channel_embedding=user_audio_channel_embedding, **kwargs
+            )
         horizon = getattr(self, "_infer_horizon", None)
         if horizon is not None:
             # fixed-length decode: an audio EOS never ends an item (its frame becomes silence); an item ends when it has produced `horizon` audio steps
@@ -1586,6 +1661,21 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
                 state.finished = state.finished & ~premature
                 self._revert_audio_eos(state, premature)
         return out
+
+    def _silence_audio_bos_frames(self, state):
+        """A sampled audio BOS marks a phrase onset (as in training). The frame is not speech: its OUTPUT becomes codec silence, while `state.last_audio_codes` keeps the BOS so the next input equals the training input."""
+        if not state.all_predictions:
+            return
+        last = state.all_predictions[-1]  # (B, C, S)
+        bos = SpecialAudioToken.get_index(SpecialAudioToken.AUDIO_BOS, self.codebook_size)
+        hit = (last == bos).any(dim=1, keepdim=True)  # (B, 1, S): a whole stacked frame is replaced
+        if not hit.any():
+            return
+        if not hasattr(self, "_codec_sil_codes_buffer"):
+            self._generate_codec_silence_buffer()
+        sil = self.codec_sil_codes.to(device=last.device, dtype=last.dtype).view(1, -1, 1).expand_as(last)
+        state.all_predictions[-1] = torch.where(hit, sil, last)
+        self._bos_onsets_seen = getattr(self, "_bos_onsets_seen", 0) + int(hit.sum())
 
     def _revert_audio_eos(self, state, mask):
         """Undo an ignored audio EOS for the items in `mask`: they are not ended, and the frame just predicted becomes codec silence (also as the next input)."""
@@ -1629,7 +1719,7 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
             audio_lens = batch['audio_lens']
             audio_codes, audio_codes_lens = self._codec_helper.audio_to_codes(audio, audio_lens)
 
-        user_audio_embedded, user_audio_embedded_lens = self._embed_source_audio(batch)
+        user_audio_embedded, user_audio_embedded_lens = self._embed_conditioning(batch)
         batch_output = self.process_batch(
             text=batch['text'],
             text_lens=batch['text_lens'],
@@ -2101,6 +2191,10 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
                 build_source_text=self.cfg.get("build_source_text", False),  # the source text channel is not used by the TTS: off by default
                 text_fill_id=self.cfg.get("text_fill_id", 21),  # 21 = `*` fill (default, as before); 0 = PAD (no fill) in the text channel
                 phoneme_fill_id=self.cfg.get("phoneme_fill_id", 21),  # same for the phoneme channel (also read by the phoneme loss / metrics)
+                build_timing=bool(self.cfg.get("use_timing_channel", False)),  # opt-in timing channel (see __init__)
+                timing_max_frames=int(self.cfg.get("timing_max_frames", 750)) if self.cfg.get("timing_embedding", "text") == "learned" else None,  # `text` mode: no limit
+                text_internal_eos=bool(self.cfg.get("text_internal_eos", True)) and not self.cfg.get("final_markers_only", False),  # False: no sentence-end EOS inside the text / phoneme channels (only the final EOS); also for validation data
+                filter_text_not_fitting=bool(self.cfg.get("filter_text_not_fitting", False)) and mode == "train",  # opt-in: drop cuts whose text / phonemes do not fit their phrase frames
             )
             dataset = FallbackDataset(dataset)
         else:
@@ -2259,3 +2353,25 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
 
         self._val_dl_wrapped_with_dist_sampler = True
         return self._validation_dl
+
+
+def _clear_forbidden_logits_keep_bos(logits, codebook_size, forbid_audio_eos=False):
+    """Like `clear_forbidden_logits` but AUDIO_BOS stays samplable (phrase onsets)."""
+    bos = SpecialAudioToken.get_index(SpecialAudioToken.AUDIO_BOS, codebook_size)
+    ids = [i for i in SpecialAudioToken.get_forbidden_tokens(codebook_size, forbid_audio_eos=forbid_audio_eos) if i != bos]
+    logits[:, :, ids] = float('-inf')
+    return logits
+
+
+def _keep_last_true(mask: torch.Tensor) -> torch.Tensor:
+    """(B, T) bool: only the LAST True of every row stays True (rows without a True stay all False)."""
+    positions = torch.arange(mask.size(1), device=mask.device).unsqueeze(0).expand_as(mask)
+    last = torch.where(mask, positions, torch.full_like(positions, -1)).max(dim=1).values
+    return mask & (positions == last.unsqueeze(1))
+
+
+def _pool_number_tokens(emb: torch.Tensor, lens: torch.Tensor) -> torch.Tensor:
+    """(N, L, E) token embeddings of N numbers, (N,) valid lengths -> (N, E): position-weighted mean (weights 1, 2, 3 ...), so token order matters."""
+    positions = torch.arange(emb.size(1), device=emb.device).unsqueeze(0)
+    weights = (positions + 1).to(emb.dtype) * (positions < lens.unsqueeze(1)).to(emb.dtype)  # (N, L)
+    return (emb * weights.unsqueeze(-1)).sum(dim=1) / weights.sum(dim=1, keepdim=True)

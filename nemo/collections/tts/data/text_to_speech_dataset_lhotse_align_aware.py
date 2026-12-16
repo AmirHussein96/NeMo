@@ -13,7 +13,7 @@
 # limitations under the License.
 import random
 import re
-from typing import Dict, List, Union
+from typing import Dict, List, Optional, Union
 
 import numpy as np
 import torch
@@ -132,6 +132,11 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
         phoneme_turn_max_words_to_drop: Turns with this many words or fewer keep empty phoneme string.
         text_fill_id: Id of the fill (`*`, `<SPECIAL_21>`) written in the target TEXT channel on every frame of a phrase after its tokens (the duration cue).
         phoneme_fill_id: The same for the target PHONEME channel (piece id 21).
+        build_timing: Default False. When True the batch carries `timing_ids` (B, T): per frame the remaining duration of its phrase in frames, counted down from the phrase length on the BOS frame to 1 on the last
+            frame of the phrase, 0 on frames without a phrase (silence / before the first phrase). Clipped to `timing_max_frames` only when it is set (default None = no clipping; the model sets it for its `learned` table).
+        text_internal_eos: Default True. False: no sentence-end EOS inside the target TEXT and PHONEME channels (BOS per phrase stays); only the final EOS on the last frame of the last phrase.
+        filter_text_not_fitting: Default False. When True every cut whose target TEXT tokens do not fit into the frames of their own phrases (the phoneme channel is NOT checked) (some token is carried over to a later phrase or dropped after
+            the last phrase, see build_token_channel) is removed from the batch (a batch where every cut is invalid is kept as is, with a warning). Counts are logged every 100 batches. Train data only (the model passes it for mode='train').
         build_source_text: When True the batch also carries the SOURCE (user) text channel (`source_tokens`, `source_token_lens`), built like the target text channel from the user supervisions. The TTS model
             does not use it, so it is off by default (saves tokenization and a batch key).
         (no option) A target supervision without an `ipa` field always gets its IPA generated on the fly from its own text, phrase by phrase, with espeak-ng
@@ -185,6 +190,10 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
         text_fill_id: int = 21,
         phoneme_fill_id: int = 21,
         build_source_text: bool = False,
+        filter_text_not_fitting: bool = False,
+        text_internal_eos: bool = True,
+        build_timing: bool = False,
+        timing_max_frames: Optional[int] = None,
     ):
         super().__init__()
         self.sample_rate = sample_rate
@@ -229,6 +238,10 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
         self.text_fill_id = text_fill_id
         self.phoneme_fill_id = phoneme_fill_id
         self.build_source_text = build_source_text
+        self.filter_text_not_fitting = filter_text_not_fitting
+        self.text_internal_eos = text_internal_eos
+        self.build_timing = build_timing
+        self.timing_max_frames = timing_max_frames
         self._ipa_warned = set()
         from nemo.collections.tts.parts.utils import espeak_ipa
 
@@ -383,17 +396,25 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
 
         return ids_fn
 
-    def _collate_text_channels(self, cuts: CutSet, batch_tokenizer_names: list[str]) -> Dict[str, torch.Tensor]:
-        target_rows, source_rows = [], []
+    def _collate_text_channels(self, cuts: CutSet, batch_tokenizer_names: list[str], _filter: bool = None) -> Dict[str, torch.Tensor]:
+        """Target (and optional source) text rows. With `filter_text_not_fitting` a cut whose text does not fit is left out; `kept_idx` lists the positions of the cuts that remain (a batch where
+        every cut is invalid is rebuilt unfiltered, with a warning)."""
+        drop = self.filter_text_not_fitting if _filter is None else _filter
+        target_rows, source_rows, timing_rows, kept = [], [], [], []
         for i, cut in enumerate(cuts):
             name = batch_tokenizer_names[i]
-            target_rows.append(
-                build_token_channel(
-                    cut, self.frame_length, self.output_roles, self._target_text_ids_fn(cut, name),
-                    bos_id=self.bos_id, eos_id=self.eos_id, fill_id=self.text_fill_id, pad_id=self.pad_id,
-                    sentence_text_fn=lambda sup: clean_text(_supervision_text(sup)),
-                )
+            windows = [] if self.build_timing else None
+            row = build_token_channel(
+                cut, self.frame_length, self.output_roles, self._target_text_ids_fn(cut, name),
+                bos_id=self.bos_id, eos_id=self.eos_id, fill_id=self.text_fill_id, pad_id=self.pad_id,
+                sentence_text_fn=(lambda sup: clean_text(_supervision_text(sup))) if self.text_internal_eos else None, drop_if_not_fit=drop, windows=windows,
             )
+            if row is None:
+                continue
+            kept.append(i)
+            target_rows.append(row)
+            if self.build_timing:
+                timing_rows.append(_timing_row(windows, len(row), self.timing_max_frames))
             if self.build_source_text:
                 source_rows.append(
                     build_token_channel(
@@ -402,10 +423,22 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
                         sentence_text_fn=lambda sup: clean_text(_supervision_text(sup)),
                     )
                 )
+        if drop:
+            self._filter_seen = getattr(self, "_filter_seen", 0) + len(cuts)
+            self._filter_removed = getattr(self, "_filter_removed", 0) + len(cuts) - len(kept)
+            self._filter_batches = getattr(self, "_filter_batches", 0) + 1
+            if self._filter_batches % 100 == 0:
+                logging.info(f"[filter_text_not_fitting] removed {self._filter_removed} of {self._filter_seen} cuts so far ({100.0 * self._filter_removed / self._filter_seen:.2f}%)")
+            if not kept:
+                logging.warning("[filter_text_not_fitting] every cut of this batch is invalid: the batch is kept unfiltered")
+                return self._collate_text_channels(cuts, batch_tokenizer_names, _filter=False)
         out = {
             "target_text_tokens": collate_vectors(target_rows, padding_value=self.pad_id),
             "target_token_lens": torch.tensor([len(t) for t in target_rows]),
+            "kept_idx": kept,
         }
+        if self.build_timing:
+            out["timing_ids"] = collate_vectors(timing_rows, padding_value=0)
         if self.build_source_text:
             out["source_tokens"] = collate_vectors(source_rows, padding_value=self.pad_id)
             out["source_token_lens"] = torch.tensor([len(t) for t in source_rows])
@@ -449,7 +482,7 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
                 build_token_channel(
                     cut, self.frame_length, self.output_roles, ids_fn,
                     bos_id=pt.bos_token_id, eos_id=pt.eos_token_id, fill_id=self.phoneme_fill_id, pad_id=pt.pad,
-                    sentence_text_fn=lambda sup: clean_text(_supervision_text(sup)), skip_fn=skip_fn,
+                    sentence_text_fn=(lambda sup: clean_text(_supervision_text(sup))) if self.text_internal_eos else None, skip_fn=skip_fn,
                 )
             )
             flags.append(dropped[0])
@@ -838,6 +871,8 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
             "task": [getattr(cut, "task", "tts") for cut in cuts],
         }
 
+        if "timing_ids" in text_data:
+            batch_dict["timing_ids"] = text_data["timing_ids"]
         if "source_tokens" in text_data:
             batch_dict["source_tokens"] = text_data["source_tokens"]
             batch_dict["source_token_lens"] = text_data["source_token_lens"]
@@ -865,9 +900,19 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
         self._initialize_tokenizers()
         cuts, batch_tokenizer_names = self._prepare_cuts(cuts)
 
-        audio_data = self._collate_audio_channels(cuts)
-        text_data = self._collate_text_channels(cuts, batch_tokenizer_names)
-        phoneme_data = self._collate_phoneme_tokens(cuts)
+        if self.filter_text_not_fitting:
+            # text first: a cut whose text does not fit is removed from the batch before audio and phonemes are built
+            text_data = self._collate_text_channels(cuts, batch_tokenizer_names)
+            kept = text_data["kept_idx"]
+            if len(kept) < len(cuts):
+                cuts = CutSet.from_cuts([cuts[i] for i in kept])
+                batch_tokenizer_names = [batch_tokenizer_names[i] for i in kept]
+            audio_data = self._collate_audio_channels(cuts)
+            phoneme_data = self._collate_phoneme_tokens(cuts)
+        else:
+            audio_data = self._collate_audio_channels(cuts)
+            text_data = self._collate_text_channels(cuts, batch_tokenizer_names)
+            phoneme_data = self._collate_phoneme_tokens(cuts)
         features = self._collect_cut_features(cuts, batch_tokenizer_names, audio_data["target_audio_lens"])
 
         return self._build_batch_dict(cuts, audio_data, text_data, phoneme_data, features)
@@ -952,7 +997,9 @@ def build_token_channel(
     sentence_text_fn=None,
     skip_fn=None,
     stats: dict = None,
-) -> torch.Tensor:
+    drop_if_not_fit: bool = False,
+    windows: list = None,
+) -> Optional[torch.Tensor]:
     """
     One token row (one id per 80 ms frame) of the supervisions whose speaker is in `roles`. Same algorithm as `build_token_channel` of
     NeMo_S2S/.../s2s_st_dataset_concat_v1_3.py (duplex translation), generic over the id space so the text and the phoneme channels share it:
@@ -966,6 +1013,8 @@ def build_token_channel(
         and always on the last frame of the last supervision.
     `ids_fn(supervision, index) -> list[int]` gives the tokens of one supervision, `skip_fn(supervision) -> bool` drops a whole supervision (turn dropout). `stats` (dict) is updated in place
     with phrases / carried_phrases / carried_tokens / dropped_tokens / sentence_eos.
+    `windows` (list, optional): receives `(first frame, end frame)` of every phrase that got a BOS (the timing channel is built from them, so it matches the BOS frames exactly).
+    `drop_if_not_fit` (default False): return None as soon as a token does not fit its own phrase (carried over, dropped after the last phrase, or overwritten by an EOS), so the caller can remove the whole cut.
     """
     total = compute_num_frames(cut.duration, frame_length, cut.sampling_rate)
     row = torch.full((total,), pad_id, dtype=torch.long)
@@ -986,17 +1035,23 @@ def build_token_channel(
         pos = max(start_pos, cursor)
         end = min(eospos, total)
         if pos >= end:  # no frame for this phrase: its tokens move on to the next one
+            if drop_if_not_fit and queue:
+                return None
             if i < len(sups) - 1 and queue:
                 _count(stats, carried_phrases=1)
             continue
         n = min(len(queue), end - pos - 1)  # one frame is taken by BOS
         row[pos] = bos_id
+        if windows is not None:
+            windows.append((pos, end))
         last_owner = i
         if n > 0:
             row[pos + 1 : pos + 1 + n] = torch.as_tensor([t for t, _ in queue[:n]], dtype=torch.long)
             _count(stats, carried_tokens=sum(owner != i for _, owner in queue[:n]))
             last_owner = queue[n - 1][1]
         del queue[:n]
+        if drop_if_not_fit and queue:
+            return None
         if not queue:
             row[pos + 1 + n : end] = fill_id
         elif i < len(sups) - 1:
@@ -1005,14 +1060,20 @@ def build_token_channel(
         if n > 0 and end - 1 > pos and sentence_text_fn is not None:
             if (not queue or queue[0][1] != last_owner) and _ENDS_SENTENCE_RE.search(sentence_text_fn(sups[last_owner])):
                 _count(stats, sentence_eos=1)
+                if drop_if_not_fit and int(row[end - 1]) not in (bos_id, eos_id, fill_id, pad_id):
+                    return None
                 if stats is not None:
                     _count_eos_overwrite(stats, int(row[end - 1]), bos_id, eos_id, fill_id, pad_id)
                 row[end - 1] = eos_id
     if queue:
+        if drop_if_not_fit:
+            return None
         _count(stats, dropped_tokens=len(queue))
     if eospos is not None:
         # eospos is the COUNT of complete frames up to the end of the last supervision, so its last valid frame index is eospos - 1
         last = min(max(eospos - 1, 0), total - 1)
+        if drop_if_not_fit and int(row[last]) not in (bos_id, eos_id, fill_id, pad_id):
+            return None
         if stats is not None:
             _count_eos_overwrite(stats, int(row[last]), bos_id, eos_id, fill_id, pad_id)
         row[last] = eos_id
@@ -1031,3 +1092,14 @@ def _count(stats: dict, **increments: int) -> None:
     if stats is not None:
         for key, value in increments.items():
             stats[key] = stats.get(key, 0) + int(value)
+
+
+def _timing_row(windows: list, total: int, max_frames: Optional[int] = None) -> torch.Tensor:
+    """Timing row (one int per frame): inside every phrase window `(first, end)` the remaining length counted down from the phrase length (on the BOS frame) to 1; 0 elsewhere. Clipped to `max_frames` when given."""
+    row = torch.zeros(total, dtype=torch.long)
+    for first, end in windows:
+        n = end - first
+        row[first:end] = n - torch.arange(n)
+        if max_frames is not None:
+            row[first:end] = row[first:end].clamp(max=max_frames)
+    return row
