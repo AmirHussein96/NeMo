@@ -155,6 +155,20 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
         del self.llm.embed_tokens
         maybe_install_lora(self)
 
+        # Optional phrase-duration head (default off): at the frame that predicts a phrase BOS, scores the expected
+        # phrase length N (in 80 ms frames) against the model's own embeddings of the number strings "1".."Nmax".
+        # The TTS timing channel counts down from this same N (see `_duration_row` in the dataset).
+        self.duration_proj = None
+        if self.cfg.get("use_duration_head", False):
+            hidden = self.embed_tokens.embedding_dim
+            self.duration_proj = torch.nn.Linear(hidden, hidden)
+            # A dot product with the pooled digit embeddings alone is additive over digits ("7" can never beat "77");
+            # this small MLP lets every number get its own class vector, starting from the model's embeddings.
+            self.duration_class_mlp = torch.nn.Sequential(
+                torch.nn.Linear(hidden, hidden), torch.nn.GELU(), torch.nn.Linear(hidden, hidden)
+            )
+            self._duration_token_cache = {}
+
         # Load the pretrained streaming ASR model and copy its parameters into the audio perception module.
         setup_speech_encoder(self)
         # Optionally load a pretrained RNNT decoder + joint (set cfg.pretrained_rnnt_asr, or
@@ -288,6 +302,7 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
         text_logits = self.lm_head(out['last_hidden_state'])  # (B, T, text_vocab_size)
         ans = {
             "text_logits": text_logits,
+            "last_hidden_state": out["last_hidden_state"],
         }
         if cache is not None:
             ans["cache"] = out["past_key_values"]
@@ -509,6 +524,10 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
                 target_tokens = target_tokens[:, :-remainder]
                 source_encoded = source_encoded[:, :-remainder]
 
+        duration_labels = None
+        if self.duration_proj is not None and batch.get("duration_labels") is not None:
+            duration_labels = self._align_duration_labels(batch, target_tokens)
+
         text_inputs = target_tokens[:, :-1]   # (B, T-1): shifted input
         text_labels = target_tokens[:, 1:]    # (B, T-1): shifted labels
 
@@ -543,6 +562,7 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
         return {
             "input_embeds": input_embeds,
             "input_lens": source_encoded_lens - 1,
+            "duration_labels": None if duration_labels is None else duration_labels[:, 1:],
             "text_labels": text_labels,
             "seq_mask": seq_mask,
             "loss_scale": loss_scale,
@@ -550,6 +570,53 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
             "asr_emb_lens": asr_emb_lens,
         }
 
+
+    def _align_duration_labels(self, batch: dict, target_tokens: Tensor) -> Tensor:
+        """(B, T) duration labels moved onto the same timeline as `target_tokens` (prompt prefix, crop/pad)."""
+        labels = batch["duration_labels"].to(target_tokens.device)
+        out = torch.zeros_like(target_tokens)
+        offsets = batch["prompt_token_lens"] if "prompt_tokens" in batch else torch.zeros(labels.size(0), dtype=torch.long)
+        for i, off in enumerate(offsets.tolist()):
+            n = max(0, min(labels.size(1), out.size(1) - off))
+            out[i, off : off + n] = labels[i, :n]
+        return out
+
+    def _duration_class_embeddings(self) -> Tensor:
+        """(Nmax, H): the model's own embedding of the number strings "1".."Nmax", pooled with position weights."""
+        n_max = self.cfg.get("duration_max_frames", 750)
+        cache = self._duration_token_cache
+        if "ids" not in cache:
+            ids = [self.tokenizer.text_to_ids(str(n)) for n in range(1, n_max + 1)]
+            lens = torch.tensor([len(i) for i in ids])
+            cache["ids"] = collate_ids(ids, self.text_pad_id)
+            cache["lens"] = lens
+        ids, lens = cache["ids"].to(self.device), cache["lens"].to(self.device)
+        return _pool_number_tokens(self.embed_tokens(ids), lens)
+
+    def _duration_loss(self, hidden: Tensor, inputs: dict):
+        """Cross-entropy of the phrase length at the frames whose label is the phrase BOS. Returns (loss, stats)."""
+        labels = inputs["duration_labels"]
+        at_bos = (inputs["text_labels"] == self.text_bos_id) & (labels > 0) & inputs["seq_mask"][:, :, 0]
+        if not at_bos.any():
+            return None, None
+        h = hidden[at_bos]
+        table = self._duration_class_embeddings()
+        if self.cfg.get("duration_head_detach", True):
+            h, table = h.detach(), table.detach()
+        n_max = table.size(0)
+        q = self.duration_proj(h.to(self.duration_proj.weight.dtype))
+        table = self.duration_class_mlp(table.to(q.dtype))
+        logits = (q @ table.to(q.dtype).T) / (q.size(-1) ** 0.5)  # (M, Nmax)
+        target = labels[at_bos].clamp(1, n_max) - 1
+        loss = torch.nn.functional.cross_entropy(logits.float(), target)
+        with torch.no_grad():
+            err = (logits.argmax(-1) - target).abs().float()
+        return loss, {
+            "duration_loss": loss.detach(),
+            "duration_mae_frames": err.mean(),
+            "duration_within_2": (err <= 2).float().mean(),
+            "duration_num_phrases": at_bos.sum().float(),
+        }
 
     def _rnnt_joint_and_loss(
         self,
@@ -743,6 +810,14 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
 
         loss = self.cfg.text_loss_weight * text_loss
 
+        # ---- Optional phrase-duration head (default off) ---------------------------------
+        duration_stats = None
+        if self.duration_proj is not None and inputs.get("duration_labels") is not None:
+            duration_loss, duration_stats = self._duration_loss(forward_outputs["last_hidden_state"], inputs)
+            if duration_loss is not None:
+                loss = loss + self.cfg.get("duration_loss_weight", 1.0) * duration_loss
+        # -----------------------------------------------------------------------------------
+
         # ---- Optional auxiliary RNNT-ASR loss --------------------------------------------
         # Additive: total_loss = text_loss_weight * text_loss + rnnt_loss_weight * rnnt_loss.
         # Gated on `use_rnnt_loss` (default False): when unset this block is a complete no-op,
@@ -767,6 +842,8 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
         }
         if rnnt_loss_val is not None:
             ans["rnnt_loss"] = rnnt_loss_val
+        if duration_stats is not None:
+            ans.update(duration_stats)
 
         self.log("batch_size", B, on_step=True, prog_bar=True, logger=True)
         self.log("sequence_length", T, on_step=True, prog_bar=True, logger=True)
@@ -1165,8 +1242,11 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
             gen_text = gen_text_out
             gen_text_len = gen_text_len_out
 
-        # Drop the '^' / '*' phrase markers from the decoded text (replace with pad, which tokens_to_str strips).
-        is_marker = (gen_text == self.text_start_id) | (gen_text == self.text_wait_id)
+        # Drop the '*' wait marker from the decoded text (replace with pad, which tokens_to_str strips). The '^' phrase-start marker is gone from the current datasets (every phrase starts with BOS):
+        # it is only dropped when `model.strip_start_marker=true`, which models trained on the old '^' datasets (ConcatV1_1 / V1_2) need.
+        is_marker = gen_text == self.text_wait_id
+        if self.cfg.get("strip_start_marker", False):
+            is_marker = is_marker | (gen_text == self.text_start_id)
         gen_text_clean = gen_text.masked_fill(is_marker, self.text_pad_id)
 
         result = {
@@ -1349,6 +1429,21 @@ class NemotronVoiceTranslateSTT(LightningModule, HFHubMixin):
             logging.info(f"Error loading model state_dict !! Retrying with partial initialization!")
             model_dict = set_model_dict_for_partial_init(state_dict, self.state_dict())
             super().load_state_dict(model_dict, strict=False)
+
+
+def collate_ids(ids: list, pad_id: int) -> Tensor:
+    """List of token-id lists -> (N, L) long tensor padded with `pad_id`."""
+    width = max(len(i) for i in ids)
+    return torch.tensor([i + [pad_id] * (width - len(i)) for i in ids], dtype=torch.long)
+
+
+def _pool_number_tokens(emb: Tensor, lens: Tensor) -> Tensor:
+    """(N, L, H) token embeddings of N numbers, (N,) valid lengths -> (N, H): position-weighted SUM with weights 1, 2, 4, ...
+    (powers of two, so every digit string gets its own vector). Order matters ("12" != "21") and repeated digits stay
+    distinct ("11" != "1": a weighted mean gives them the same vector; weights 1, 2, 3 still collide "112" with "221")."""
+    positions = torch.arange(emb.size(1), device=emb.device).unsqueeze(0)
+    weights = (2.0 ** positions).to(emb.dtype) * (positions < lens.unsqueeze(1)).to(emb.dtype)
+    return (emb * weights.unsqueeze(-1)).sum(dim=1)
 
 
 # Backward-compatibility alias so existing configs that reference

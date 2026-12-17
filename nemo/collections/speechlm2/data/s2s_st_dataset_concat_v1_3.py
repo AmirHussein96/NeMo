@@ -121,7 +121,9 @@ class DuplexS2SDatasetConcatV1_3(torch.utils.data.Dataset):
         add_lang_prompt: bool = False,
         lang_map: dict = None,
         lang_prompt_style: str = "long_chat_template",
+        duration_labels: bool = False,
     ):
+        self.duration_labels = duration_labels
         self.tokenizer = tokenizer
         self.frame_length = frame_length
         self.source_sample_rate = source_sample_rate
@@ -234,8 +236,15 @@ class DuplexS2SDatasetConcatV1_3(torch.utils.data.Dataset):
         else:
             target_audio, target_audio_lens = None, None
             
-        target_tokens, target_token_lens = collate_token_channel(
-                                            cuts, self.tokenizer, self.frame_length, roles=self.output_roles)
+        duration_labels = None
+        if self.duration_labels:
+            target_tokens, target_token_lens, duration_labels = collate_token_channel(
+                cuts, self.tokenizer, self.frame_length, roles=self.output_roles, return_durations=True
+            )
+        else:
+            target_tokens, target_token_lens = collate_token_channel(
+                cuts, self.tokenizer, self.frame_length, roles=self.output_roles
+            )
         source_tokens, source_token_lens = collate_token_channel(
             cuts, self.tokenizer, self.frame_length, roles=self.input_roles
         )
@@ -312,6 +321,7 @@ class DuplexS2SDatasetConcatV1_3(torch.utils.data.Dataset):
             "lang_pairs": lang_pairs,
             "prompt_token_lens": prompt_token_lens,
             **( {"prompt_tokens": prompt_tokens} if prompt_tokens is not None else {} ),
+            **( {"duration_labels": duration_labels} if duration_labels is not None else {} ),
         }
 
 
@@ -354,18 +364,32 @@ def collate_token_channel(
     frame_length: Seconds,
     roles: set[str],
     stats: dict = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_durations: bool = False,
+):
+    """Returns ``(tokens, token_lens)``; with ``return_durations=True`` also ``duration_labels`` (B, T): the phrase
+    length in frames (``end - pos``) on each phrase's BOS frame, 0 elsewhere (see ``_duration_row``)."""
     pad_id = get_pad_id(tokenizer)
     wait_id = _single_token_id(tokenizer, "*")
+    all_windows = [[] for _ in cuts]
     tokens = [
         build_token_channel(
-            c, tokenizer=tokenizer, frame_length=frame_length, roles=roles, pad_id=pad_id, wait_id=wait_id, stats=stats
+            c,
+            tokenizer=tokenizer,
+            frame_length=frame_length,
+            roles=roles,
+            pad_id=pad_id,
+            wait_id=wait_id,
+            stats=stats,
+            windows=w if return_durations else None,
         )
-        for c in cuts
+        for c, w in zip(cuts, all_windows)
     ]
     token_lens = torch.tensor([len(tt) for tt in tokens])
-    tokens = collate_vectors(tokens, padding_value=pad_id)
-    return tokens, token_lens
+    padded = collate_vectors(tokens, padding_value=pad_id)
+    if not return_durations:
+        return padded, token_lens
+    durations = collate_vectors([_duration_row(w, len(tt)) for w, tt in zip(all_windows, tokens)], padding_value=0)
+    return padded, token_lens, durations
 
 
 def build_token_channel(
@@ -376,6 +400,7 @@ def build_token_channel(
     pad_id: int = -1,
     wait_id: int = None,
     stats: dict = None,
+    windows: list = None,
 ) -> torch.Tensor:
     """
     Builds the text-token row of one channel: every phrase starts with BOS at its own start frame, followed by as many
@@ -383,6 +408,9 @@ def build_token_channel(
     writes its own BOS first and then the carried tokens before its own text. Once the pending text is exhausted, the
     rest of that phrase's frames are filled with the "wait" token ``*`` (instead of PAD; the model must not scale its loss). There is no ``^`` marker. Text is never
     written before its own phrase starts; only the last phrase can still lose text (counted in ``stats``).
+
+    ``windows``, if a list, receives one ``(pos, end)`` frame window per phrase that got a BOS (``pos`` = BOS frame,
+    ``end`` = one past the phrase's last frame); ``end - pos`` is the phrase duration in frames.
 
     ``stats``, if given, is updated in place with ``phrases``, ``carried_phrases`` (phrases that overflowed into the
     next one), ``carried_tokens`` (tokens written in a later phrase than their own), ``truncated`` and
@@ -424,6 +452,8 @@ def build_token_channel(
             continue
         n = min(len(queue), end - pos - 1)  # one frame is taken by BOS
         tokens[pos] = tokenizer.bos
+        if windows is not None:
+            windows.append((pos, end))
         if n > 0:
             tokens[pos + 1 : pos + 1 + n] = torch.as_tensor([t for t, _ in queue[:n]], dtype=torch.long)
             _count(stats, carried_tokens=sum(owner != i for _, owner in queue[:n]))
@@ -484,3 +514,12 @@ def _count(stats: dict | None, **increments: int) -> None:
     if stats is not None:
         for name, value in increments.items():
             stats[name] = stats.get(name, 0) + value
+
+
+def _duration_row(windows: list, total: int) -> torch.Tensor:
+    """One int per frame: on each phrase's BOS frame the phrase length ``end - pos`` in frames (the number the TTS timing
+    channel counts down from, see ``_timing_row`` in the TTS dataset); 0 on every other frame."""
+    row = torch.zeros(total, dtype=torch.long)
+    for pos, end in windows:
+        row[pos] = end - pos
+    return row

@@ -64,6 +64,7 @@ def train(cfg):
         add_lang_prompt=cfg.data.get("add_lang_prompt", False),
         lang_map=cfg.data.get("lang_map", None),
         lang_prompt_style=cfg.data.get("lang_prompt_style", "long_chat_template"),
+        duration_labels=bool(cfg.model.get("use_duration_head", False)),
     )
     datamodule = DataModule(cfg.data, tokenizer=model.tokenizer, dataset=dataset)
 
