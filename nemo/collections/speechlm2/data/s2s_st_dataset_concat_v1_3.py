@@ -120,6 +120,7 @@ class DuplexS2SDatasetConcatV1_3(torch.utils.data.Dataset):
         training_speaker_duration: float = 3.0,
         add_lang_prompt: bool = False,
         lang_map: dict = None,
+        lang_prompt_style: str = "long_chat_template",
     ):
         self.tokenizer = tokenizer
         self.frame_length = frame_length
@@ -129,6 +130,11 @@ class DuplexS2SDatasetConcatV1_3(torch.utils.data.Dataset):
         self.output_roles = set(ifnone(output_roles, ["agent"]))
         self.training_speaker_duration = training_speaker_duration
         self.add_lang_prompt = add_lang_prompt
+        assert lang_prompt_style in ("long_chat_template", "short_bos_targetlang_eos"), (
+            f"Unknown lang_prompt_style={lang_prompt_style!r}; "
+            "expected 'long_chat_template' or 'short_bos_targetlang_eos'"
+        )
+        self.lang_prompt_style = lang_prompt_style
         self.lang_map = lang_map if lang_map is not None else _DEFAULT_LANG_MAP
         self.source_samples_per_frame = int(source_sample_rate * frame_length)
         self.target_samples_per_frame = int(target_sample_rate * frame_length)
@@ -185,13 +191,20 @@ class DuplexS2SDatasetConcatV1_3(torch.utils.data.Dataset):
         as ``tokenizer.bos``/``tokenizer.eos``, with no duplication), so we
         don't additionally prepend/append them.
 
+        ``lang_prompt_style="short_bos_targetlang_eos"`` instead emits just
+        ``<bos>{tgt_name}<eos>`` (3 tokens; language names are single tokens).
+
         Falls back to ``<eos>`` only when a code is unknown/missing.
         """
         try:
             tgt_name = self.lang_map.get(tgt_lang.lower())
             if tgt_name is None:
                 raise ValueError(f"Unknown target language code: {tgt_lang!r}")
-            prompt_text = f"<s>System\nYou are an expert at translating to {tgt_name}.</s>\n<s>Assistant\n"
+            if self.lang_prompt_style == "short_bos_targetlang_eos":
+                # 3 tokens only: <bos> {TargetLanguageName} <eos>  (e.g. <s>German</s>)
+                prompt_text = f"<s>{tgt_name}</s>"
+            else:
+                prompt_text = f"<s>System\nYou are an expert at translating to {tgt_name}.</s>\n<s>Assistant\n"
             ids = self.tokenizer.text_to_ids(prompt_text)
         except Exception as e:
             logging.warning(
