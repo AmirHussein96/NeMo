@@ -81,6 +81,8 @@ def test_timing_row_without_a_maximum_does_not_clip():
 class _FakeTokenizer:
     pad = 0
 
+    pad = 0
+
     def encode(self, text, tokenizer_name):  # one token per character: "12" -> [1, 2]
         return [int(c) + 1 for c in text]
 
@@ -117,3 +119,31 @@ def test_text_timing_embedding_passes_gradients_to_the_text_embedding():
     model = _FakeModel()
     EasyMagpieTTSAlignAwareModel._timing_text_embeddings(model, torch.tensor([[3, 4]])).sum().backward()
     assert model.table.weight.grad is not None and model.table.weight.grad.abs().sum() > 0
+
+
+class _DigitsModel(_FakeModel):
+    """Just what `_timing_digit_embeddings` touches (3 slots, small MLP)."""
+
+    def __init__(self):
+        super().__init__()
+        self.timing_digit_slots = 3
+        self.timing_digit_mlp = torch.nn.Sequential(torch.nn.Linear(27, 8), torch.nn.GELU(), torch.nn.Linear(8, 8))
+
+
+@pytest.mark.unit
+def test_digits_timing_has_no_collisions_zero_is_zero_and_order_matters():
+    model = _DigitsModel()
+    numbers = list(range(1, 751))
+    out = EasyMagpieTTSAlignAwareModel._timing_digit_embeddings(model, torch.tensor([numbers + [0]]))
+    assert torch.all(out[0, -1] == 0)  # no phrase
+    assert torch.unique(out[0, :-1].detach().round(decimals=5), dim=0).shape[0] == 750  # "1" / "11" / "111" and "112" / "221" all differ
+    out2 = EasyMagpieTTSAlignAwareModel._timing_digit_embeddings(model, torch.tensor([[12, 21, 12]]))
+    assert torch.allclose(out2[0, 0], out2[0, 2]) and not torch.allclose(out2[0, 0], out2[0, 1])
+
+
+@pytest.mark.unit
+def test_digits_timing_passes_gradients_to_text_embedding_and_mlp():
+    model = _DigitsModel()
+    EasyMagpieTTSAlignAwareModel._timing_digit_embeddings(model, torch.tensor([[3, 41]])).sum().backward()
+    assert model.table.weight.grad.abs().sum() > 0
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in model.timing_digit_mlp[0].parameters())

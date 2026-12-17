@@ -159,6 +159,15 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
         # the source channel. `timing_embedding`: "text" (default; the number as a string through the TTS text embedding, no new parameters) | "learned" (a small trainable table, row 0 = zeros).
         self.timing_max_frames = int(cfg.get('timing_max_frames', 750))
         self._timing_token_cache = {}  # number -> token ids (`text` mode: any number, no maximum)
+        self.timing_digit_slots = int(cfg.get('timing_digit_slots', 3))
+        if cfg.get('use_timing_channel', False) and cfg.get('timing_embedding', 'text') == 'digits':
+            # `digits`: per-slot embeddings of the number's digit tokens (right-aligned, so units are always the last slot) + a mask, concatenated and mapped to the input width by a small trainable MLP.
+            width = self.timing_digit_slots * cfg.embedding_dim + self.timing_digit_slots
+            self.timing_digit_mlp = nn.Sequential(
+                nn.Linear(width, cfg.embedding_dim), nn.GELU(), nn.Linear(cfg.embedding_dim, cfg.embedding_dim)
+            )
+            nn.init.normal_(self.timing_digit_mlp[2].weight, std=0.02)  # start as a small perturbation of the input, like `learned`
+            nn.init.zeros_(self.timing_digit_mlp[2].bias)
         if cfg.get('use_timing_channel', False) and cfg.get('timing_embedding', 'text') == 'learned':
             self.timing_embedding_table = nn.Embedding(self.timing_max_frames + 1, cfg.embedding_dim, padding_idx=0)
             nn.init.normal_(self.timing_embedding_table.weight, std=0.02)
@@ -1396,10 +1405,37 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
             table = table.to(pooled.dtype).index_copy(0, nonzero, pooled)
         return table[inverse]
 
+    def _timing_digit_embeddings(self, ids: torch.Tensor) -> torch.Tensor:
+        """(B, T) ints -> (B, T, E). Each distinct number is tokenized (cached; the Nemotron tokenizer gives one token per digit), the last `timing_digit_slots` tokens are
+        right-aligned into slots (hundreds, tens, units ...), embedded with the TTS text embedding, empty slots zeroed, and `[slot embeddings; slot mask]` goes through a small MLP.
+        Different numbers always give different MLP inputs ("1", "11", "111" no longer collide). 0 (no phrase) is the zero vector."""
+        values, inverse = torch.unique(ids, return_inverse=True)
+        slots, emb_dim = self.timing_digit_slots, self.cfg.embedding_dim
+        nonzero = (values > 0).nonzero().flatten()
+        table = torch.zeros(values.numel(), emb_dim, device=ids.device, dtype=self.dtype)
+        if nonzero.numel() > 0:
+            name = self.cfg.get("timing_tokenizer_name", "nemotron_nano_30b")
+            token_ids = torch.full((nonzero.numel(), slots), self.tokenizer.pad, dtype=torch.long, device=ids.device)
+            mask = torch.zeros(nonzero.numel(), slots, device=ids.device)
+            for i, n in enumerate(values[nonzero].tolist()):
+                if n not in self._timing_token_cache:
+                    self._timing_token_cache[n] = self.tokenizer.encode(text=str(n), tokenizer_name=name)
+                toks = self._timing_token_cache[n][-slots:]
+                token_ids[i, slots - len(toks) :] = torch.tensor(toks, device=ids.device)
+                mask[i, slots - len(toks) :] = 1.0
+            lens = torch.full((nonzero.numel(),), slots, device=ids.device)
+            slot_emb = self.embed_text_tokens(token_ids, text_lens=lens) * mask.unsqueeze(-1).to(self.dtype)  # (U', slots, E)
+            features = torch.cat([slot_emb.flatten(1), mask.to(slot_emb.dtype)], dim=-1)
+            out = self.timing_digit_mlp(features.to(self.timing_digit_mlp[0].weight.dtype))
+            table = table.to(out.dtype).index_copy(0, nonzero, out)
+        return table[inverse]
+
     def _timing_embeddings(self, timing_ids: torch.Tensor) -> torch.Tensor:
-        """(B, T) ints -> (B, T, E). 0 = no phrase = zero vector. `learned`: clipped to `timing_max_frames` (fixed table); `text`: no limit."""
+        """(B, T) ints -> (B, T, E). 0 = no phrase = zero vector. `learned`: clipped to `timing_max_frames` (fixed table); `text` / `digits`: no limit."""
         if self.cfg.get("timing_embedding", "text") == "learned":
             return self.timing_embedding_table(timing_ids.clamp(0, self.timing_max_frames))
+        if self.cfg.get("timing_embedding", "text") == "digits":
+            return self._timing_digit_embeddings(timing_ids)
         return self._timing_text_embeddings(timing_ids)
 
     def _embed_conditioning(self, batch):
