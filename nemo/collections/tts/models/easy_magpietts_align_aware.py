@@ -2229,6 +2229,10 @@ class EasyMagpieTTSAlignAwareModel(EasyMagpieTTSInferenceModel):
                 phoneme_fill_id=self.cfg.get("phoneme_fill_id", 21),  # same for the phoneme channel (also read by the phoneme loss / metrics)
                 build_timing=bool(self.cfg.get("use_timing_channel", False)),  # opt-in timing channel (see __init__)
                 timing_max_frames=int(self.cfg.get("timing_max_frames", 750)) if self.cfg.get("timing_embedding", "text") == "learned" else None,  # `text` mode: no limit
+                context_as_source=bool(self.cfg.get("context_as_source", False)),  # opt-in: context audio as the source row + causal shift (see the dataset)
+                context_shift_max_seconds=float(self.cfg.get("context_shift_max_seconds", 2.0)),
+                context_source_start=str(self.cfg.get("context_source_start", "first")),
+                filter_empty_user_channel=bool(self.cfg.get("filter_empty_user_channel", True)),  # only active with context_as_source
                 text_internal_eos=bool(self.cfg.get("text_internal_eos", True)) and not self.cfg.get("final_markers_only", False),  # False: no sentence-end EOS inside the text / phoneme channels (only the final EOS); also for validation data
                 filter_text_not_fitting=bool(self.cfg.get("filter_text_not_fitting", False)) and mode == "train",  # opt-in: drop cuts whose text / phonemes do not fit their phrase frames
             )

@@ -22,7 +22,7 @@ import torch.utils.data
 from lhotse import CutSet, Seconds, compute_num_frames
 from lhotse.cut import Cut
 from lhotse.dataset.collation import collate_audio, collate_matrices, collate_vectors
-from lhotse.utils import ifnone
+from lhotse.utils import fastcopy, ifnone
 from omegaconf import DictConfig
 
 from nemo.collections.common.tokenizers.text_to_speech.tts_tokenizers import IPABPETokenizer
@@ -194,6 +194,10 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
         text_internal_eos: bool = True,
         build_timing: bool = False,
         timing_max_frames: Optional[int] = None,
+        context_as_source: bool = False,
+        context_shift_max_seconds: float = 2.0,
+        context_source_start: str = "first",
+        filter_empty_user_channel: bool = True,
     ):
         super().__init__()
         self.sample_rate = sample_rate
@@ -242,6 +246,22 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
         self.text_internal_eos = text_internal_eos
         self.build_timing = build_timing
         self.timing_max_frames = timing_max_frames
+        # Context-as-source (default OFF): a cut that has `custom.context_audio` but a silent source gets a causal layout:
+        # everything (text, phonemes, timing, masks, target audio) moves S seconds later, S = min(context duration, `context_shift_max_seconds`)
+        # on the frame grid, and the source row is the first S seconds ("first") or a random S-second piece ("random") of the context audio, then zeros.
+        # All other cuts are untouched. See `_context_shift_seconds`.
+        assert context_source_start in ("first", "random"), context_source_start
+        assert not (context_as_source and load_16khz_audio), "context_as_source does not support load_16khz_audio"
+        self.context_as_source = context_as_source
+        self.context_shift_max_seconds = context_shift_max_seconds
+        self.context_source_start = context_source_start
+        # Only while `context_as_source` is on: a cut whose user channel would stay empty (silent source and no usable context audio) is dropped. Cuts with real user audio are kept.
+        self.filter_empty_user_channel = filter_empty_user_channel
+        self._user_filter_counts = [0, 0, 0]  # batches, cuts seen, cuts dropped
+        if context_as_source and load_cached_codes_if_available:
+            logging.warning(
+                "context_as_source=true with load_cached_codes_if_available=true: cuts that carry cached target_codes are not shifted (and, with filter_empty_user_channel, dropped if their source is silent). Set load_cached_codes_if_available=false to use the shifted target audio."
+            )
         self._ipa_warned = set()
         from nemo.collections.tts.parts.utils import espeak_ipa
 
@@ -299,7 +319,9 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
             return tensor[:, : self.num_audio_codebooks]
         return tensor
 
-    def _collate_audio_channels(self, cuts: CutSet) -> Dict[str, torch.Tensor]:
+    def _collate_audio_channels(self, cuts: CutSet, shifts: Optional[List[float]] = None) -> Dict[str, torch.Tensor]:
+        """`shifts` (seconds per cut, None = no cut is shifted): for a shifted cut the target gets that much silence in front and the source row is
+        the context audio (see `_context_source`), both on the original, unshifted cut."""
         with fp32_precision():
             target_audio, target_audio_lens = collate_audio(
                 cuts.resample(self.sample_rate, recording_field="target_audio"), recording_field="target_audio"
@@ -325,6 +347,10 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
                     t_audio = normalize_volume(t_audio)
                     s_audio = normalize_volume(s_audio)
 
+                if shifts is not None and shifts[i] > 0:
+                    t_audio = np.concatenate([np.zeros(int(round(shifts[i] * self.sample_rate)), dtype=t_audio.dtype), t_audio])
+                    s_audio = self._context_source(cut, shifts[i], len(s_audio))
+
                 target_audio_list.append(torch.from_numpy(t_audio))
                 source_audio_list.append(torch.from_numpy(s_audio))
 
@@ -341,6 +367,56 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
             "source_audio": source_audio,
             "source_audio_lens": source_audio_lens,
         }
+
+    def _context_shift_seconds(self, cut: Cut) -> float:
+        """Seconds this cut is shifted by `context_as_source`; 0.0 = the cut is left exactly as it is. A cut qualifies when it has `custom.context_audio`, is not
+        going to use cached target codes (`target_codes` present and `load_cached_codes_if_available`: their silence prefix is not built) and has a silent source (task `tts`, or a source recording whose peak is below 1e-4).
+        S = min(context duration, `context_shift_max_seconds`), rounded down to the frame grid."""
+        if not cut.has_custom("context_audio"):
+            return 0.0
+        if cut.has_custom("target_codes") and self.load_cached_codes_if_available:
+            return 0.0  # cached codes would be loaded unshifted; set load_cached_codes_if_available=false so the shifted target audio is used
+        shift = min(float(cut.context_audio.duration), self.context_shift_max_seconds)
+        shift = int(shift / self.frame_length + 1e-6) * self.frame_length
+        if shift <= 0:
+            return 0.0
+        if self._source_has_audio(cut):
+            return 0.0  # a real user turn: keep the cut as it is
+        return float(shift)
+
+    def _source_has_audio(self, cut: Cut) -> bool:
+        """True when the cut's source recording carries sound (peak above 1e-4). `tts` cuts have no source (zeros) and are not loaded."""
+        if str(getattr(cut, "task", "tts")).lower() == "tts":
+            return False
+        source = cut.resample(self.source_sample_rate).load_audio()
+        return source.size > 0 and float(np.abs(source).max()) > 1e-4
+
+    def _drop_empty_user_channel(self, cuts: CutSet, shifts: List[float]) -> List[int]:
+        """Indices of the cuts to keep: shifted cuts (their user channel is the context audio) and cuts with real user audio. A batch where nothing would be kept is kept whole (with a warning)."""
+        keep = [i for i, (cut, sh) in enumerate(zip(cuts, shifts)) if sh > 0 or self._source_has_audio(cut)]
+        if not keep:
+            logging.warning("filter_empty_user_channel: every cut of the batch has an empty user channel; keeping the batch unfiltered")
+            keep = list(range(len(cuts)))
+        counts = self._user_filter_counts
+        counts[0] += 1
+        counts[1] += len(cuts)
+        counts[2] += len(cuts) - len(keep)
+        if counts[0] % 100 == 0:
+            logging.info(f"[filter_empty_user_channel] removed {counts[2]} of {counts[1]} cuts so far")
+        return keep
+
+    def _context_source(self, cut: Cut, shift: float, source_len: int) -> np.ndarray:
+        """Source row of a shifted cut: `shift` seconds of the context audio (peak-normalized as the other audio), then zeros; `source_len` + shift samples long."""
+        context = cut.context_audio.resample(self.source_sample_rate).load_audio().squeeze(0)
+        if self.volume_norm:
+            context = normalize_volume(context)
+        shift_samples = int(round(shift * self.source_sample_rate))
+        start = 0
+        if self.context_source_start == "random" and len(context) > shift_samples:
+            start = random.randint(0, len(context) - shift_samples)
+        row = np.zeros(source_len + shift_samples, dtype=context.dtype)
+        row[:shift_samples] = context[start : start + shift_samples]
+        return row
 
     def _target_text_ids_fn(self, cut: Cut, tokenizer_name: str):
         """Token ids of one target supervision: special tokens stripped, optional partial phonemization, continuation space for every phrase after the first."""
@@ -900,17 +976,36 @@ class MagpieTTSLhotseAlignAwareDataset(torch.utils.data.Dataset):
         self._initialize_tokenizers()
         cuts, batch_tokenizer_names = self._prepare_cuts(cuts)
 
+        # `audio_cuts` are the original cuts (audio is loaded from them); `cuts` are what every other channel is built from: the same cuts, except
+        # that a cut shifted by `context_as_source` is replaced by a copy that is S seconds longer with all its supervisions S seconds later.
+        audio_cuts, shifts = cuts, None
+        if self.context_as_source:
+            found = [self._context_shift_seconds(cut) for cut in cuts]
+            if self.filter_empty_user_channel:
+                keep = self._drop_empty_user_channel(cuts, found)
+                if len(keep) < len(cuts):
+                    cuts = CutSet.from_cuts([cuts[i] for i in keep])
+                    audio_cuts = cuts
+                    found = [found[i] for i in keep]
+                    batch_tokenizer_names = [batch_tokenizer_names[i] for i in keep]
+            if any(found):
+                shifts = found
+                cuts = CutSet.from_cuts([_shifted_cut(c, sh) if sh > 0 else c for c, sh in zip(cuts, shifts)])
+
         if self.filter_text_not_fitting:
             # text first: a cut whose text does not fit is removed from the batch before audio and phonemes are built
             text_data = self._collate_text_channels(cuts, batch_tokenizer_names)
             kept = text_data["kept_idx"]
             if len(kept) < len(cuts):
                 cuts = CutSet.from_cuts([cuts[i] for i in kept])
+                audio_cuts = CutSet.from_cuts([audio_cuts[i] for i in kept])
+                if shifts is not None:
+                    shifts = [shifts[i] for i in kept]
                 batch_tokenizer_names = [batch_tokenizer_names[i] for i in kept]
-            audio_data = self._collate_audio_channels(cuts)
+            audio_data = self._collate_audio_channels(audio_cuts, shifts)
             phoneme_data = self._collate_phoneme_tokens(cuts)
         else:
-            audio_data = self._collate_audio_channels(cuts)
+            audio_data = self._collate_audio_channels(audio_cuts, shifts)
             text_data = self._collate_text_channels(cuts, batch_tokenizer_names)
             phoneme_data = self._collate_phoneme_tokens(cuts)
         features = self._collect_cut_features(cuts, batch_tokenizer_names, audio_data["target_audio_lens"])
@@ -1103,3 +1198,10 @@ def _timing_row(windows: list, total: int, max_frames: Optional[int] = None) -> 
         if max_frames is not None:
             row[first:end] = row[first:end].clamp(max=max_frames)
     return row
+
+
+def _shifted_cut(cut: Cut, shift: float) -> Cut:
+    """Copy of `cut` that is `shift` seconds longer, every supervision `shift` seconds later (what text, phoneme, timing and mask channels are built from). The copy's recording is NOT shifted: load audio from the original cut."""
+    return fastcopy(
+        cut, duration=round(cut.duration + shift, 8), supervisions=[sup.with_offset(shift) for sup in cut.supervisions]
+    )
